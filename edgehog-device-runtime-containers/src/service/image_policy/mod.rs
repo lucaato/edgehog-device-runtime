@@ -188,6 +188,11 @@ pub struct ImagePolicyService {
     verifier: CosignVerifier,
 }
 
+struct SyncedImagePolicies {
+    removed: HashSet<Sha256Digest>,
+    errors: HashSet<Sha256Digest>,
+}
+
 impl ImagePolicyService {
     /// Creates a new [`ImagePolicyService`] with the given fallback `default` policy and no
     /// [`TrustStore`].
@@ -258,8 +263,27 @@ impl ImagePolicyService {
     where
         D: Client + PropAccess + Send + Sync + 'static,
     {
-        let available_keys = self.sync_stored_public_keys(device).await?;
+        let removed_keys = self.sync_stored_public_keys(device).await?;
+        let synced_policies = self.sync_stored_image_policies(device).await?;
 
+        self.reconcile_available_public_keys(device, removed_keys)
+            .await;
+        self.reconcile_available_image_policies(device, synced_policies)
+            .await;
+
+        Ok(())
+    }
+
+    /// Fetches stored `ImagePolicy` and `AvailableImagePolicies` properties, applies stored rules
+    /// into [`PolicyTable`] and rebuilds the matcher, returning the remaining `removed` policies
+    /// (available before, now unset by Astarte) and `errors`.
+    async fn sync_stored_image_policies<D>(
+        &mut self,
+        device: &mut D,
+    ) -> Result<SyncedImagePolicies, ServiceError>
+    where
+        D: Client + PropAccess + Send + Sync + 'static,
+    {
         let policy_events = ImagePolicy::fetch(device).await?;
         let mut available_policies = AvailableImagePolicy::fetch(device).await?;
 
@@ -298,31 +322,41 @@ impl ImagePolicyService {
             }
         }
 
-        self.reconcile_available_public_keys(device, available_keys)
-            .await;
+        Ok(SyncedImagePolicies {
+            removed: available_policies,
+            errors: error_ids,
+        })
+    }
 
+    /// Reconciles `AvailableImagePolicies` properties against [`PolicyTable`] and invalid stored
+    /// rules.
+    async fn reconcile_available_image_policies<D>(
+        &self,
+        device: &mut D,
+        synced: SyncedImagePolicies,
+    ) where
+        D: Client + Send + Sync + 'static,
+    {
         // Unset stale AvailableImagePolicies properties that are no longer active
-        for policy_id in available_policies {
-            if self.table.status(&policy_id).is_none() && !error_ids.contains(&policy_id) {
+        for policy_id in synced.removed {
+            if self.table.status(&policy_id).is_none() && !synced.errors.contains(&policy_id) {
                 AvailableImagePolicy::new(policy_id).unset(device).await;
             }
         }
 
         // Update status of AvailableImagePolicies
         for (id, status) in self.table.statuses() {
-            if !error_ids.contains(&id) {
+            if !synced.errors.contains(&id) {
                 AvailableImagePolicy::new(id).send(device, status).await;
             }
         }
 
         // Set error status for invalid stored rules
-        for id in error_ids {
+        for id in synced.errors {
             AvailableImagePolicy::new(id)
                 .send(device, ImagePolicyStatus::Error)
                 .await;
         }
-
-        Ok(())
     }
 
     /// Applies a live [`ImagePolicy`] update, reconciles `AvailableImagePolicies`,
@@ -780,15 +814,8 @@ enum ValidatedMapping {
 }
 
 impl PolicyTable {
-    /// Applies a single [`ImagePolicy`] event to `self.map` without rebuilding the matcher,
-    /// returning `(outcome, matcher_changed)`.
-    pub(crate) fn apply_event(&mut self, event: ImagePolicy) -> Result<PolicyOutcome, PolicyError> {
-        let ImagePolicy {
-            registry_id: id,
-            mapping,
-        } = event;
-
-        let validated = match mapping {
+    pub(crate) fn validate_mapping(&mut self, mapping: ImagePolicyMapping) -> Result<ValidatedMapping> {
+        match mapping {
             ImagePolicyMapping::Repository(Some(raw_scope)) => {
                 let repository = self.validate_repository_scope(id, &raw_scope)?;
                 ValidatedMapping::Repository(Some(repository))
@@ -807,7 +834,18 @@ impl PolicyTable {
                 ValidatedMapping::KeyId(Some(key_id))
             }
             ImagePolicyMapping::KeyId(None) => ValidatedMapping::KeyId(None),
-        };
+        }
+    }
+
+    /// Applies a single [`ImagePolicy`] event to `self.map` without rebuilding the matcher,
+    /// returning `(outcome, matcher_changed)`.
+    pub(crate) fn apply_event(&mut self, event: ImagePolicy) -> Result<PolicyOutcome, PolicyError> {
+        let ImagePolicy {
+            registry_id: id,
+            mapping,
+        } = event;
+
+        let validated = self.validate_mapping(mapping);
 
         let entry = self.map.entry(id).or_default();
         let prev_complete = entry.complete_policy().map(CompletePolicy::into_static);

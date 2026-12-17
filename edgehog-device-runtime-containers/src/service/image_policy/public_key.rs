@@ -225,7 +225,8 @@ impl PublicKeyTable {
 
 impl ImagePolicyService {
     /// Fetches stored `PublicKey` and `AvailablePublicKeys` properties, applies stored keys into
-    /// [`PublicKeyTable`], and returns the remaining `available_keys` set.
+    /// [`PublicKeyTable`], and returns the remaining `removed_keys` set. Keys that were available
+    /// before that are now unset by astarte.
     pub(super) async fn sync_stored_public_keys<D>(
         &mut self,
         device: &mut D,
@@ -257,7 +258,7 @@ impl ImagePolicyService {
     pub(super) async fn reconcile_available_public_keys<D>(
         &self,
         device: &mut D,
-        mut available_keys: HashSet<Sha256Digest>,
+        mut removed_keys: HashSet<Sha256Digest>,
     ) where
         D: Client + Send + Sync + 'static,
     {
@@ -269,11 +270,11 @@ impl ImagePolicyService {
             .collect();
 
         for missing_key in &missing_referenced_keys {
-            available_keys.remove(missing_key);
+            removed_keys.remove(missing_key);
         }
 
         // Unset stale AvailablePublicKeys properties
-        for stale_key_id in available_keys {
+        for stale_key_id in removed_keys {
             if !self.keys.contains(&stale_key_id) {
                 AvailablePublicKey::new(stale_key_id).unset(device).await;
             }
