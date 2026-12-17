@@ -316,37 +316,119 @@ pub enum SignatureError {
     },
 }
 
-#[derive(Debug, Default)]
-enum CosignBackend {
-    #[default]
-    Real,
-    #[cfg(test)]
-    Mock(tests::MockCosignProvider),
+cfg_if::cfg_if! {
+    if #[cfg(test)] {
+        pub(crate) type DefaultCosignClient = tests::MockCosignClient;
+    } else {
+        pub(crate) type DefaultCosignClient = sigstore::cosign::Client;
+    }
 }
 
 /// Executes Cosign signature discovery and verification against OCI registries.
-#[derive(Debug, Default)]
-pub(crate) struct CosignVerifier {
-    backend: CosignBackend,
+#[derive(Default)]
+pub(crate) struct CosignVerifier<C = DefaultCosignClient> {
+    client: C,
+    http_client: Option<C>,
 }
 
-impl CosignVerifier {
-    #[cfg(test)]
-    pub(crate) fn with_mock_provider(provider: tests::MockCosignProvider) -> Self {
-        Self {
-            backend: CosignBackend::Mock(provider),
-        }
+impl<C> Debug for CosignVerifier<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CosignVerifier").finish_non_exhaustive()
+    }
+}
+
+impl CosignVerifier<sigstore::cosign::Client> {
+    pub(crate) fn new(truststore: Option<&TrustStore>) -> Result<Self, SignatureError> {
+        let client = Self::build_real_client(ClientProtocol::Https, truststore)?;
+        let http_client = Self::build_real_client(ClientProtocol::Http, truststore)?;
+
+        Ok(Self {
+            client,
+            http_client: Some(http_client),
+        })
     }
 
+    fn build_real_client(
+        protocol: ClientProtocol,
+        truststore: Option<&TrustStore>,
+    ) -> Result<sigstore::cosign::Client, SignatureError> {
+        let builder = ClientBuilder::default()
+            .allow_missing_tlog()
+            .with_oci_client_config(ClientConfig {
+                protocol,
+                ..Default::default()
+            });
+
+        let client = if let Some(truststore) = truststore {
+            let repo = sigstore::trust::ManualTrustRoot {
+                fulcio_certs: truststore
+                    .ca_certificates()
+                    .iter()
+                    .map(|c| CertificateDer::from_slice(&c.data))
+                    .collect::<Vec<_>>(),
+                ..Default::default()
+            };
+
+            builder
+                .with_trust_repository(&repo)
+                .map_err(|err| SignatureError::BuildClient(Box::new(err)))?
+                .build()
+        } else {
+            builder.build()
+        };
+
+        client.map_err(|err| SignatureError::BuildClient(Box::new(err)))
+    }
+
+    /// Returns `true` when `registry` points to a loopback address (`localhost`, `127.0.0.0/8`, or
+    /// `::1`), where Docker/Podman allow plain HTTP local registries (e.g. `localhost:5000`).
+    fn is_loopback_registry(registry: &str) -> bool {
+        let host = if let Some(rest) = registry.strip_prefix('[') {
+            rest.split_once(']').map_or(registry, |(ipv6, _)| ipv6)
+        } else if registry.parse::<IpAddr>().is_ok() {
+            registry
+        } else {
+            registry
+                .rsplit_once(':')
+                .map_or(registry, |(host, _port)| host)
+        };
+
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
+    fn docker_credentials_to_sigstore_auth(credentials: Option<DockerCredentials>) -> Auth {
+        let Some(creds) = credentials else {
+            return Auth::Anonymous;
+        };
+
+        if let (Some(username), Some(password)) = (creds.username, creds.password)
+            && (!username.is_empty() || !password.is_empty())
+        {
+            return Auth::Basic(username, password);
+        }
+
+        if let Some(token) = creds
+            .identitytoken
+            .or(creds.registrytoken)
+            .filter(|t| !t.is_empty())
+        {
+            return Auth::Bearer(token);
+        }
+
+        Auth::Anonymous
+    }
+}
+
+impl<C: CosignCapabilities + Send> CosignVerifier<C> {
     /// Resolves the remote manifest digest of `reference`, fetches its Cosign signature layers for
     /// that exact digest, verifies at least one signature matches `verifier`, and returns the
     /// verified `sha256:...` manifest digest so the caller can pull by immutable digest.
     pub(crate) async fn verify_for_pull(
-        &self,
+        &mut self,
         reference: &str,
         credentials: Option<DockerCredentials>,
         verifier: &CertificateVerifier,
-        truststore: Option<&TrustStore>,
     ) -> Result<String, SignatureError> {
         let oci_ref: OciReference =
             reference
@@ -356,46 +438,36 @@ impl CosignVerifier {
                     source: Box::new(source),
                 })?;
 
-        let auth = docker_credentials_to_sigstore_auth(credentials);
+        let auth = CosignVerifier::docker_credentials_to_sigstore_auth(credentials);
 
-        match &self.backend {
-            CosignBackend::Real => {
-                let https_client = build_real_client(ClientProtocol::Https, truststore)?;
-                match triangulate_and_verify(https_client, &oci_ref, &auth, reference, verifier)
+        let res =
+            Self::triangulate_and_verify(&mut self.client, &oci_ref, &auth, reference, verifier)
+                .await;
+
+        match (res, &mut self.http_client) {
+            (
+                Err(SignatureError::ResolveDigest { .. } | SignatureError::FetchSignatures { .. }),
+                Some(http_client),
+            ) if CosignVerifier::is_loopback_registry(oci_ref.registry()) => {
+                debug!(
+                    registry = oci_ref.registry(),
+                    "HTTPS registry verification failed on loopback registry, retrying over HTTP"
+                );
+                Self::triangulate_and_verify(http_client, &oci_ref, &auth, reference, verifier)
                     .await
-                {
-                    Err(
-                        SignatureError::ResolveDigest { .. }
-                        | SignatureError::FetchSignatures { .. },
-                    ) if is_loopback_registry(oci_ref.registry()) => {
-                        debug!(
-                            registry = oci_ref.registry(),
-                            "HTTPS registry verification failed on loopback registry, retrying over HTTP"
-                        );
-                        let http_client = build_real_client(ClientProtocol::Http, truststore)?;
-                        triangulate_and_verify(http_client, &oci_ref, &auth, reference, verifier)
-                            .await
-                    }
-                    other => other,
-                }
             }
-            #[cfg(test)]
-            CosignBackend::Mock(provider) => {
-                let client = provider.make_client();
-                triangulate_and_verify(client, &oci_ref, &auth, reference, verifier).await
-            }
+            (other, _) => other,
         }
     }
 
     /// Verifies an already-pulled image's local `manifest_digest` (`sha256:...`) against
     /// `verifier`.
     pub(crate) async fn verify_manifest_digest(
-        &self,
+        &mut self,
         reference: &str,
         manifest_digest: &str,
         credentials: Option<DockerCredentials>,
         verifier: &CertificateVerifier,
-        truststore: Option<&TrustStore>,
     ) -> Result<bool, SignatureError> {
         let oci_ref: OciReference =
             reference
@@ -411,173 +483,91 @@ impl CosignVerifier {
             manifest_digest.to_string(),
         );
 
-        let auth = docker_credentials_to_sigstore_auth(credentials);
+        let auth = CosignVerifier::docker_credentials_to_sigstore_auth(credentials);
 
-        match &self.backend {
-            CosignBackend::Real => {
-                let https_client = build_real_client(ClientProtocol::Https, truststore)?;
-                match verify_pinned_layers(https_client, &pinned_ref, &auth, verifier).await {
-                    Err(SignatureError::FetchSignatures { .. })
-                        if is_loopback_registry(oci_ref.registry()) =>
-                    {
-                        debug!(
-                            registry = oci_ref.registry(),
-                            "HTTPS registry verification failed on loopback registry, retrying over HTTP"
-                        );
-                        let http_client = build_real_client(ClientProtocol::Http, truststore)?;
-                        verify_pinned_layers(http_client, &pinned_ref, &auth, verifier).await
-                    }
-                    other => other,
-                }
+        let res = Self::verify_pinned_layers(&mut self.client, &pinned_ref, &auth, verifier).await;
+
+        match (res, &mut self.http_client) {
+            (Err(SignatureError::FetchSignatures { .. }), Some(http_client))
+                if CosignVerifier::is_loopback_registry(oci_ref.registry()) =>
+            {
+                debug!(
+                    registry = oci_ref.registry(),
+                    "HTTPS registry verification failed on loopback registry, retrying over HTTP"
+                );
+                Self::verify_pinned_layers(http_client, &pinned_ref, &auth, verifier).await
             }
-            #[cfg(test)]
-            CosignBackend::Mock(provider) => {
-                let client = provider.make_client();
-                verify_pinned_layers(client, &pinned_ref, &auth, verifier).await
-            }
+            (other, _) => other,
         }
     }
-}
 
-fn build_real_client(
-    protocol: ClientProtocol,
-    truststore: Option<&TrustStore>,
-) -> Result<sigstore::cosign::Client, SignatureError> {
-    let builder = ClientBuilder::default()
-        .allow_missing_tlog()
-        // TODO we can probably do this only once in the constructor
-        .with_oci_client_config(ClientConfig {
-            protocol,
-            ..Default::default()
-        })
-        .allow_missing_tlog();
+    async fn triangulate_and_verify(
+        client: &mut C,
+        oci_ref: &OciReference,
+        auth: &Auth,
+        reference: &str,
+        verifier: &CertificateVerifier,
+    ) -> Result<String, SignatureError> {
+        let (_, source_digest) = client.triangulate(oci_ref, auth).await.map_err(|source| {
+            SignatureError::ResolveDigest {
+                reference: reference.to_string(),
+                source: Box::new(source),
+            }
+        })?;
 
-    let client = if let Some(truststore) = truststore {
-        let repo = sigstore::trust::ManualTrustRoot {
-            fulcio_certs: truststore
-                .ca_certificates()
-                .iter()
-                .map(|c| CertificateDer::from_slice(&c.data))
-                .collect::<Vec<_>>(),
-            ..Default::default()
-        };
+        let pinned_ref = OciReference::with_digest(
+            oci_ref.registry().to_string(),
+            oci_ref.repository().to_string(),
+            source_digest.clone(),
+        );
 
-        builder
-            .with_trust_repository(&repo)
-            .map_err(|err| SignatureError::BuildClient(Box::new(err)))?
-            .build()
-    } else {
-        builder.build()
-    };
+        debug!(
+            ?pinned_ref,
+            %source_digest,
+            "triangulated image"
+        );
 
-    client.map_err(|err| SignatureError::BuildClient(Box::new(err)))
-}
+        let layers = client
+            .trusted_signature_layers(auth, &pinned_ref)
+            .await
+            .map_err(|source| SignatureError::FetchSignatures {
+                reference: pinned_ref.to_string(),
+                source: Box::new(source),
+            })?;
 
-/// Returns `true` when `registry` points to a loopback address (`localhost`, `127.0.0.0/8`, or
-/// `::1`), where Docker/Podman allow plain HTTP local registries (e.g. `localhost:5000`).
-fn is_loopback_registry(registry: &str) -> bool {
-    let host = if let Some(rest) = registry.strip_prefix('[') {
-        rest.split_once(']').map_or(registry, |(ipv6, _)| ipv6)
-    } else if registry.parse::<IpAddr>().is_ok() {
-        registry
-    } else {
-        registry
-            .rsplit_once(':')
-            .map_or(registry, |(host, _port)| host)
-    };
+        debug!(
+            reference,
+            %source_digest,
+            layers = layers.len(),
+            "fetched cosign signature layers for pull verification"
+        );
 
-    host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
-async fn triangulate_and_verify<C: CosignCapabilities + Send>(
-    mut client: C,
-    oci_ref: &OciReference,
-    auth: &Auth,
-    reference: &str,
-    verifier: &CertificateVerifier,
-) -> Result<String, SignatureError> {
-    let (_, source_digest) = client.triangulate(oci_ref, auth).await.map_err(|source| {
-        SignatureError::ResolveDigest {
-            reference: reference.to_string(),
-            source: Box::new(source),
+        if verify_layers(verifier, &layers) {
+            Ok(source_digest)
+        } else {
+            Err(SignatureError::VerificationFailed {
+                reference: reference.to_string(),
+                digest: source_digest,
+            })
         }
-    })?;
-
-    let pinned_ref = OciReference::with_digest(
-        oci_ref.registry().to_string(),
-        oci_ref.repository().to_string(),
-        source_digest.clone(),
-    );
-
-    debug!(
-        ?pinned_ref,
-        %source_digest,
-        "triangulated image"
-    );
-
-    let layers = client
-        .trusted_signature_layers(auth, &pinned_ref)
-        .await
-        .map_err(|source| SignatureError::FetchSignatures {
-            reference: pinned_ref.to_string(),
-            source: Box::new(source),
-        })?;
-
-    debug!(
-        reference,
-        %source_digest,
-        layers = layers.len(),
-        "fetched cosign signature layers for pull verification"
-    );
-
-    if verify_layers(verifier, &layers) {
-        Ok(source_digest)
-    } else {
-        Err(SignatureError::VerificationFailed {
-            reference: reference.to_string(),
-            digest: source_digest,
-        })
-    }
-}
-
-async fn verify_pinned_layers<C: CosignCapabilities + Send>(
-    mut client: C,
-    pinned_ref: &OciReference,
-    auth: &Auth,
-    verifier: &CertificateVerifier,
-) -> Result<bool, SignatureError> {
-    let layers = client
-        .trusted_signature_layers(auth, pinned_ref)
-        .await
-        .map_err(|source| SignatureError::FetchSignatures {
-            reference: pinned_ref.to_string(),
-            source: Box::new(source),
-        })?;
-
-    Ok(verify_layers(verifier, &layers))
-}
-
-fn docker_credentials_to_sigstore_auth(credentials: Option<DockerCredentials>) -> Auth {
-    let Some(creds) = credentials else {
-        return Auth::Anonymous;
-    };
-
-    if let (Some(username), Some(password)) = (creds.username, creds.password)
-        && (!username.is_empty() || !password.is_empty())
-    {
-        return Auth::Basic(username, password);
     }
 
-    if let Some(token) = creds
-        .identitytoken
-        .or(creds.registrytoken)
-        .filter(|t| !t.is_empty())
-    {
-        return Auth::Bearer(token);
-    }
+    async fn verify_pinned_layers(
+        client: &mut C,
+        pinned_ref: &OciReference,
+        auth: &Auth,
+        verifier: &CertificateVerifier,
+    ) -> Result<bool, SignatureError> {
+        let layers = client
+            .trusted_signature_layers(auth, pinned_ref)
+            .await
+            .map_err(|source| SignatureError::FetchSignatures {
+                reference: pinned_ref.to_string(),
+                source: Box::new(source),
+            })?;
 
-    Auth::Anonymous
+        Ok(verify_layers(verifier, &layers))
+    }
 }
 
 #[cfg(test)]
@@ -597,6 +587,16 @@ pub(crate) mod tests {
     };
 
     use super::*;
+
+    impl CosignVerifier<MockCosignClient> {
+        pub(crate) fn new(_: Option<&TrustStore>) -> Result<Self, SignatureError> {
+            Ok(Self::default())
+        }
+
+        pub(crate) fn client(&self) -> &MockCosignClient {
+            &self.client
+        }
+    }
 
     /// Generates a test CA certificate and a leaf code-signing certificate signed by that CA,
     /// returning `(ca_pem, leaf_cert_pem, leaf_cert_der, leaf_key_pem)`.
@@ -686,14 +686,14 @@ pub(crate) mod tests {
         pub(crate) layers: Vec<SignatureLayer>,
     }
 
-    /// Deterministic offline [`CosignClientProvider`] for unit tests.
+    /// Deterministic offline [`CosignCapabilities`] client for unit tests.
     #[derive(Debug, Clone, Default)]
-    pub(crate) struct MockCosignProvider {
+    pub(crate) struct MockCosignClient {
         entries: Arc<Mutex<BTreeMap<String, MockCosignEntry>>>,
         pub(crate) calls: Arc<Mutex<Vec<String>>>,
     }
 
-    impl MockCosignProvider {
+    impl MockCosignClient {
         pub(crate) fn insert(
             &self,
             key: impl Into<String>,
@@ -712,18 +712,6 @@ pub(crate) mod tests {
         pub(crate) fn call_count(&self) -> usize {
             self.calls.lock().unwrap().len()
         }
-
-        pub(crate) fn make_client(&self) -> MockCosignClient {
-            MockCosignClient {
-                entries: Arc::clone(&self.entries),
-                calls: Arc::clone(&self.calls),
-            }
-        }
-    }
-
-    pub(crate) struct MockCosignClient {
-        entries: Arc<Mutex<BTreeMap<String, MockCosignEntry>>>,
-        calls: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
@@ -993,7 +981,7 @@ pub(crate) mod tests {
             "::1",
         ] {
             assert!(
-                is_loopback_registry(loopback),
+                CosignVerifier::is_loopback_registry(loopback),
                 "expected {loopback} to be loopback"
             );
         }
@@ -1006,7 +994,7 @@ pub(crate) mod tests {
             "10.0.0.1:5000",
         ] {
             assert!(
-                !is_loopback_registry(non_loopback),
+                !CosignVerifier::is_loopback_registry(non_loopback),
                 "expected {non_loopback} NOT to be loopback"
             );
         }
@@ -1137,15 +1125,11 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let cosign = CosignVerifier::default();
+        let mut cosign =
+            CosignVerifier::<sigstore::cosign::Client>::new(Some(&truststore)).unwrap();
 
         let digest = cosign
-            .verify_for_pull(
-                &image_ref,
-                Some(creds.clone()),
-                &valid_verifier,
-                Some(&truststore),
-            )
+            .verify_for_pull(&image_ref, Some(creds.clone()), &valid_verifier)
             .await
             .unwrap();
         assert_eq!(digest, target_manifest_digest);
@@ -1157,7 +1141,6 @@ pub(crate) mod tests {
                     target_manifest_digest,
                     Some(creds.clone()),
                     &valid_verifier,
-                    Some(&truststore)
                 )
                 .await
                 .unwrap()
@@ -1165,12 +1148,7 @@ pub(crate) mod tests {
 
         assert!(matches!(
             cosign
-                .verify_for_pull(
-                    &image_ref,
-                    Some(creds.clone()),
-                    &wrong_verifier,
-                    Some(&truststore)
-                )
+                .verify_for_pull(&image_ref, Some(creds.clone()), &wrong_verifier)
                 .await,
             Err(SignatureError::VerificationFailed { .. })
         ));
@@ -1182,7 +1160,6 @@ pub(crate) mod tests {
                     target_manifest_digest,
                     Some(creds),
                     &wrong_verifier,
-                    Some(&truststore)
                 )
                 .await
                 .unwrap()

@@ -646,7 +646,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         SecretRefResource::publish(&mut ctx).await.unwrap();
@@ -693,7 +693,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         SecretRefResource::publish(&mut ctx).await.unwrap();
@@ -724,7 +724,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         let mut resource = SecretRefResource::up(ctx).await.unwrap();
@@ -744,7 +744,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
         let err = resource.create(&mut ctx2).await.unwrap_err();
         match err {
@@ -792,7 +792,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         SecretRefResource::down(ctx).await.unwrap();
@@ -828,7 +828,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         SecretRefResource::unset(&mut ctx).await.unwrap();
@@ -894,7 +894,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         let resource = SecretRefResource::up(ctx).await.unwrap();
@@ -908,7 +908,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         let bind = resource.to_container_bind(&ctx2).await.unwrap();
@@ -945,7 +945,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         let err = resource.to_container_bind(&ctx).await.unwrap_err();
@@ -1000,14 +1000,14 @@ mod tests {
             PropertyStatus::Available,
         );
 
-        let policies = ImagePolicyService::default();
+        let mut policies = ImagePolicyService::default();
         let ctx = Context {
             id: secret_ref_id,
             store: &mut store,
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &policies,
+            policies: &mut policies,
         };
 
         SecretRefResource::up(ctx).await.unwrap();
@@ -1054,7 +1054,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         SecretRefResource::up(ctx).await.unwrap();
@@ -1088,7 +1088,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
         let err = SecretRefResource::fetch(&mut ctx).await.unwrap_err();
         assert!(matches!(
@@ -1112,7 +1112,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
         let err = SecretRefResource::fetch(&mut ctx2).await.unwrap_err();
         assert!(matches!(
@@ -1170,14 +1170,14 @@ mod tests {
             PropertyStatus::Error,
         );
 
-        let policies = ImagePolicyService::default();
+        let mut policies = ImagePolicyService::default();
         let ctx = Context {
             id: secret_ref_id,
             store: &mut store,
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &policies,
+            policies: &mut policies,
         };
 
         SecretRefResource::up(ctx).await.unwrap_err();
@@ -1220,7 +1220,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         SecretRefResource::down(ctx).await.unwrap_err();
@@ -1251,14 +1251,14 @@ mod tests {
             PropertyStatus::Received,
         );
 
-        let policies = ImagePolicyService::default();
+        let mut policies = ImagePolicyService::default();
         let mut ctx = Context {
             id: secret_ref_id,
             store: &mut store,
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &policies,
+            policies: &mut policies,
         };
 
         SecretRefResource::publish(&mut ctx).await.unwrap();
@@ -1294,14 +1294,14 @@ mod tests {
 
         expect_available_secret_ref_unset(&mut device, &mut seq, &secret_ref_id);
 
-        let policies = ImagePolicyService::default();
+        let mut policies = ImagePolicyService::default();
         let ctx = Context {
             id: secret_ref_id,
             store: &mut store,
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &policies,
+            policies: &mut policies,
         };
 
         SecretRefResource::teardown(ctx).await.unwrap();

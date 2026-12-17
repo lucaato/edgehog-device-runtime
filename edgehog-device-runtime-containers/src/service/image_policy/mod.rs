@@ -59,6 +59,108 @@ use self::public_key::PublicKeyTable;
 pub(crate) use self::public_key::PublicKeyUpdate;
 use self::reference::{normalize_image_reference, normalize_policy_scope};
 
+// pub trait PropertyStatus {}
+
+// pub trait PropertyResource<C> {
+//     type Id;
+//     type Event;
+//     type Status;
+
+//     // request property
+//     async fn requested(context: &mut C) -> Result<Vec<Self>, AstarteError>;
+
+//     // property marked as available by the device
+//     async fn available(context: &mut C) -> Result<HashSet<Self::Id>, AstarteError>;
+// }
+
+// pub trait PropertyResourceStore<C> {
+//     type Prop;
+//     type Filter;
+
+//     async fn sync(&mut self, context: &mut C) -> Result<(), ServiceError>;
+
+//     async fn add(prop: Self::Prop) -> Result;
+// }
+
+// pub trait PropertyResourceReference<R> {
+//     fn update<S>(&mut self, this: &S)
+//     where
+//         S: PropertyResourceStore;
+
+//     fn update_many(&mut self, this: &[S]) -> {
+
+//     }
+// }
+
+// impl<C> PropertyResource<C> for ImagePolicy
+// where
+//     C: Client + PropAccess + Send + Sync + 'static,
+// {
+//     type Id = Sha256Digest;
+
+//     async fn requested(device: &mut C) -> Result<Vec<Self>, AstarteError> {
+//         ImagePolicy::fetch(device).await
+//     }
+
+//     async fn available(device: &mut C) -> Result<HashSet<Self::Id>, AstarteError> {
+//         AvailableImagePolicy::fetch(device).await
+//     }
+// }
+
+/*
+impl<C> PropertyResourceStore<C> for PolicyTable
+where
+    C: Client + PropAccess + Send + Sync + 'static,
+{
+    async fn sync(&mut self, device: &mut C) -> Result<(), ServiceError>
+    where
+        P: PropertyResource<C>,
+    {
+        let requested = ImagePolicy::fetch(device).await?;
+
+        let mut rebuild = false;
+        let mut error_ids = HashSet::new();
+
+        for event in requested {
+            let registry_id = event.registry_id;
+
+            match self.apply_event(event) {
+                Ok(outcome) => rebuild |= outcome.is_changed(),
+                Err(error) => {
+                    warn!(
+                        error = format!("{:#}", eyre::Report::new(error)),
+                        %registry_id,
+                        "ignoring invalid stored ImagePolicy rule"
+                    );
+
+                    error_ids.insert(registry_id);
+                }
+            }
+        }
+
+        if rebuild {
+            match self.build_matcher() {
+                Ok(matcher) => {
+                    return Ok(matcher);
+                }
+                Err(error) => {
+                    error!(
+                        %error,
+                        "couldn't rebuild the image policy matcher, keeping the stale one"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn handle(prop: Self::Prop) -> Self::Available {
+        todo!()
+    }
+}
+*/
+
+// impl PrepertyResourceReferrer for ImagePolicyService {}
+
 /// Error returned when validating or building container image policies.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -146,14 +248,43 @@ pub(crate) struct PolicySnapshot {
 }
 
 impl PolicySnapshot {
+    fn with_default(default: DefaultContainerPolicy) -> Self {
+        Self {
+            default,
+            matcher: PolicyMatcher::default(),
+        }
+    }
+
+    // replaces the matcher and returns the previous snapshot
+    fn replace_matcher(&mut self, new: PolicyMatcher) -> Self {
+        let prev = std::mem::replace(&mut self.matcher, new);
+
+        Self {
+            default: self.default,
+            matcher: prev,
+        }
+    }
+
     pub(crate) fn policy_for(&self, image_reference: &str) -> ContainerPolicy {
         let Some(canonical) = normalize_image_reference(image_reference) else {
+            warn!(image_reference, "invalid OCI image reference, rejecting");
+
             return ContainerPolicy::Reject;
         };
 
-        self.matcher
+        let policy = self
+            .matcher
             .match_canonical(&canonical)
-            .unwrap_or_else(|| ContainerPolicy::from(self.default))
+            .unwrap_or_else(|| ContainerPolicy::from(self.default));
+
+        debug!(
+            image_reference,
+            canonical_repository = %canonical,
+            ?policy,
+            "evaluated container image policy"
+        );
+
+        policy
     }
 }
 
@@ -177,32 +308,53 @@ impl From<DefaultContainerPolicy> for ContainerPolicy {
     }
 }
 
+struct PolicyStore {
+    table: PolicyTable,
+    snapshot: PolicySnapshot,
+}
+
+impl PolicyStore {
+    fn with_default(default: DefaultContainerPolicy) -> Self {
+        Self {
+            table: PolicyTable::default(),
+            snapshot: PolicySnapshot::with_default(default),
+        }
+    }
+}
+
+struct PublicKeyStore {
+    truststore: Option<TrustStore>,
+    keys: PublicKeyTable,
+}
+
 /// Manages dynamic container image pull policies, public keys, and signature verification.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ImagePolicyService {
-    default: DefaultContainerPolicy,
     truststore: Option<TrustStore>,
     keys: PublicKeyTable,
     table: PolicyTable,
-    matcher: PolicyMatcher,
+    snapshot: PolicySnapshot,
     verifier: CosignVerifier,
+}
+
+struct SyncedImagePolicies {
+    removed: HashSet<Sha256Digest>,
+    errors: HashSet<Sha256Digest>,
 }
 
 impl ImagePolicyService {
     /// Creates a new [`ImagePolicyService`] with the given fallback `default` policy and no
     /// [`TrustStore`].
-    #[must_use]
-    pub fn new(default: DefaultContainerPolicy) -> Self {
+    pub fn new(default: DefaultContainerPolicy) -> Result<Self, SignatureError> {
         Self::with_truststore(default, None)
     }
 
     /// Creates a new [`ImagePolicyService`] with the given fallback `default` policy and optional
     /// X.509 certificate [`TrustStore`].
-    #[must_use]
     pub fn with_truststore(
         default: DefaultContainerPolicy,
         truststore: Option<TrustStore>,
-    ) -> Self {
+    ) -> Result<Self, SignatureError> {
         let (truststore, keys) = match truststore {
             Some(mut ts) => {
                 let keys =
@@ -212,39 +364,15 @@ impl ImagePolicyService {
             None => (None, PublicKeyTable::default()),
         };
 
-        Self {
-            default,
+        let verifier = <CosignVerifier>::new(truststore.as_ref())?;
+
+        Ok(Self {
             truststore,
             keys,
             table: PolicyTable::default(),
-            matcher: PolicyMatcher::default(),
-            verifier: CosignVerifier::default(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_cosign_provider(
-        default: DefaultContainerPolicy,
-        truststore: Option<TrustStore>,
-        provider: crate::service::sigstore::tests::MockCosignProvider,
-    ) -> Self {
-        let (truststore, keys) = match truststore {
-            Some(mut ts) => {
-                let keys =
-                    PublicKeyTable::from_initial_certificates(ts.take_initial_certificates());
-                (Some(ts), keys)
-            }
-            None => (None, PublicKeyTable::default()),
-        };
-
-        Self {
-            default,
-            truststore,
-            keys,
-            table: PolicyTable::default(),
-            matcher: PolicyMatcher::default(),
-            verifier: CosignVerifier::with_mock_provider(provider),
-        }
+            snapshot: PolicySnapshot::with_default(default),
+            verifier,
+        })
     }
 
     /// Loads stored `PublicKey` and `ImagePolicy` properties from Astarte and reconciles
@@ -258,8 +386,27 @@ impl ImagePolicyService {
     where
         D: Client + PropAccess + Send + Sync + 'static,
     {
-        let available_keys = self.sync_stored_public_keys(device).await?;
+        let removed_keys = self.sync_stored_public_keys(device).await?;
+        let synced_policies = self.sync_stored_image_policies(device).await?;
 
+        self.reconcile_available_public_keys(device, removed_keys)
+            .await;
+        self.reconcile_available_image_policies(device, synced_policies)
+            .await;
+
+        Ok(())
+    }
+
+    /// Fetches stored `ImagePolicy` and `AvailableImagePolicies` properties, applies stored rules
+    /// into [`PolicyTable`] and rebuilds the matcher, returning the remaining `removed` policies
+    /// (available before, now unset by Astarte) and `errors`.
+    async fn sync_stored_image_policies<D>(
+        &mut self,
+        device: &mut D,
+    ) -> Result<SyncedImagePolicies, ServiceError>
+    where
+        D: Client + PropAccess + Send + Sync + 'static,
+    {
         let policy_events = ImagePolicy::fetch(device).await?;
         let mut available_policies = AvailableImagePolicy::fetch(device).await?;
 
@@ -287,7 +434,7 @@ impl ImagePolicyService {
         if rebuild {
             match self.table.build_matcher() {
                 Ok(matcher) => {
-                    self.matcher = matcher;
+                    let _first = self.snapshot.replace_matcher(matcher);
                 }
                 Err(error) => {
                     error!(
@@ -298,31 +445,41 @@ impl ImagePolicyService {
             }
         }
 
-        self.reconcile_available_public_keys(device, available_keys)
-            .await;
+        Ok(SyncedImagePolicies {
+            removed: available_policies,
+            errors: error_ids,
+        })
+    }
 
+    /// Reconciles `AvailableImagePolicies` properties against [`PolicyTable`] and invalid stored
+    /// rules.
+    async fn reconcile_available_image_policies<D>(
+        &self,
+        device: &mut D,
+        synced: SyncedImagePolicies,
+    ) where
+        D: Client + Send + Sync + 'static,
+    {
         // Unset stale AvailableImagePolicies properties that are no longer active
-        for policy_id in available_policies {
-            if self.table.status(&policy_id).is_none() && !error_ids.contains(&policy_id) {
+        for policy_id in synced.removed {
+            if self.table.status(&policy_id).is_none() && !synced.errors.contains(&policy_id) {
                 AvailableImagePolicy::new(policy_id).unset(device).await;
             }
         }
 
         // Update status of AvailableImagePolicies
         for (id, status) in self.table.statuses() {
-            if !error_ids.contains(&id) {
+            if !synced.errors.contains(&id) {
                 AvailableImagePolicy::new(id).send(device, status).await;
             }
         }
 
         // Set error status for invalid stored rules
-        for id in error_ids {
+        for id in synced.errors {
             AvailableImagePolicy::new(id)
                 .send(device, ImagePolicyStatus::Error)
                 .await;
         }
-
-        Ok(())
     }
 
     /// Applies a live [`ImagePolicy`] update, reconciles `AvailableImagePolicies`,
@@ -369,7 +526,7 @@ impl ImagePolicyService {
             }
 
             if let Some(old_key) = prev_key
-                && !self.matcher.is_key_referenced(&old_key)
+                && !self.snapshot.matcher.is_key_referenced(&old_key)
             {
                 self.not_referenced_key(&old_key, device).await;
             }
@@ -428,15 +585,9 @@ impl ImagePolicyService {
             );
         })?;
 
-        let prev = std::mem::replace(&mut self.matcher, matcher);
+        let previous = self.snapshot.replace_matcher(matcher);
 
-        Ok((
-            outcome,
-            Some(PolicySnapshot {
-                default: self.default,
-                matcher: prev,
-            }),
-        ))
+        Ok((outcome, Some(previous)))
     }
 
     /// Returns the current [`ImagePolicyStatus`] for `id`, or `None` if all fields are unset.
@@ -459,32 +610,13 @@ impl ImagePolicyService {
 
     /// Resolves the [`ContainerPolicy`] for `image_reference`.
     pub(crate) fn policy_for(&self, image_reference: &str) -> ContainerPolicy {
-        let Some(canonical) = normalize_image_reference(image_reference) else {
-            debug!(
-                image_reference,
-                "invalid OCI image reference, rejecting by policy"
-            );
-            return ContainerPolicy::Reject;
-        };
-        let policy = self
-            .matcher
-            .match_canonical(&canonical)
-            .unwrap_or_else(|| ContainerPolicy::from(self.default));
-
-        debug!(
-            image_reference,
-            canonical_repository = %canonical,
-            ?policy,
-            "evaluated container image policy"
-        );
-
-        policy
+        self.snapshot.policy_for(image_reference)
     }
 
     /// Evaluates whether `image` may be pulled under the active policy, performing remote Sigstore
     /// verification before any layers are downloaded when governed by `SignedBy`.
     pub(crate) async fn evaluate_pull(
-        &self,
+        &mut self,
         image: &Image,
     ) -> Result<PullDecision, PullPolicyError> {
         match self.policy_for(&image.reference) {
@@ -506,12 +638,7 @@ impl ImagePolicyService {
 
                 let manifest_digest = self
                     .verifier
-                    .verify_for_pull(
-                        &image.reference,
-                        credentials,
-                        verifier,
-                        self.truststore.as_ref(),
-                    )
+                    .verify_for_pull(&image.reference, credentials, verifier)
                     .await?;
 
                 Ok(PullDecision::Verified { manifest_digest })
@@ -520,7 +647,11 @@ impl ImagePolicyService {
     }
 
     /// Evaluates `/verified` (`AvailableImages`) for an already-pulled local image.
-    pub(crate) async fn verify_pulled_image(&self, image: &Image, inspect: &ImageInspect) -> bool {
+    pub(crate) async fn verify_pulled_image(
+        &mut self,
+        image: &Image,
+        inspect: &ImageInspect,
+    ) -> bool {
         match self.policy_for(&image.reference) {
             ContainerPolicy::InsecureAcceptAnything => true,
             ContainerPolicy::Reject => false,
@@ -559,7 +690,6 @@ impl ImagePolicyService {
                         &manifest_digest_str,
                         credentials,
                         verifier,
-                        self.truststore.as_ref(),
                     )
                     .await
                 {
@@ -780,15 +910,12 @@ enum ValidatedMapping {
 }
 
 impl PolicyTable {
-    /// Applies a single [`ImagePolicy`] event to `self.map` without rebuilding the matcher,
-    /// returning `(outcome, matcher_changed)`.
-    pub(crate) fn apply_event(&mut self, event: ImagePolicy) -> Result<PolicyOutcome, PolicyError> {
-        let ImagePolicy {
-            registry_id: id,
-            mapping,
-        } = event;
-
-        let validated = match mapping {
+    pub(crate) fn validate_mapping(
+        &mut self,
+        id: &Sha256Digest,
+        mapping: ImagePolicyMapping,
+    ) -> Result<ValidatedMapping, PolicyError> {
+        let res = match mapping {
             ImagePolicyMapping::Repository(Some(raw_scope)) => {
                 let repository = self.validate_repository_scope(id, &raw_scope)?;
                 ValidatedMapping::Repository(Some(repository))
@@ -808,6 +935,19 @@ impl PolicyTable {
             }
             ImagePolicyMapping::KeyId(None) => ValidatedMapping::KeyId(None),
         };
+
+        Ok(res)
+    }
+
+    /// Applies a single [`ImagePolicy`] event to `self.map` without rebuilding the matcher,
+    /// returning `(outcome, matcher_changed)`.
+    pub(crate) fn apply_event(&mut self, event: ImagePolicy) -> Result<PolicyOutcome, PolicyError> {
+        let ImagePolicy {
+            registry_id: id,
+            mapping,
+        } = event;
+
+        let validated = self.validate_mapping(&id, mapping)?;
 
         let entry = self.map.entry(id).or_default();
         let prev_complete = entry.complete_policy().map(CompletePolicy::into_static);
@@ -853,7 +993,7 @@ impl PolicyTable {
 
     fn validate_repository_scope(
         &self,
-        id: Sha256Digest,
+        id: &Sha256Digest,
         raw_scope: &str,
     ) -> Result<String, PolicyError> {
         let normalized = normalize_policy_scope(raw_scope).inspect_err(|error| {
@@ -861,16 +1001,17 @@ impl PolicyTable {
         })?;
 
         let expected = Sha256Digest::hash(raw_scope.as_bytes());
-        if expected != id {
+
+        if expected != *id {
             debug!(%expected, actual = %id, "registry_id does not match sha256 of repository scope");
             return Err(PolicyError::RegistryIdMismatch {
                 expected,
-                actual: id,
+                actual: *id,
             });
         }
 
         if self.map.iter().any(|(&other_id, entry)| {
-            other_id != id && entry.repository.as_deref() == Some(&normalized)
+            other_id != *id && entry.repository.as_deref() == Some(&normalized)
         }) {
             return Err(PolicyError::DuplicateRepository(normalized));
         }
@@ -933,6 +1074,18 @@ mod tests {
     };
 
     use super::*;
+
+    impl Default for ImagePolicyService {
+        fn default() -> Self {
+            Self {
+                truststore: Default::default(),
+                keys: Default::default(),
+                table: Default::default(),
+                snapshot: PolicySnapshot::with_default(DefaultContainerPolicy::default()),
+                verifier: CosignVerifier::default(),
+            }
+        }
+    }
 
     pub(super) fn repository_event(id: Sha256Digest, repo: Option<&str>) -> ImagePolicy {
         ImagePolicy::from_event(image_policy_event(
@@ -1035,7 +1188,7 @@ mod tests {
             ContainerPolicy::InsecureAcceptAnything
         );
 
-        let reject_service = ImagePolicyService::new(DefaultContainerPolicy::Reject);
+        let reject_service = ImagePolicyService::new(DefaultContainerPolicy::Reject).unwrap();
         assert_eq!(
             reject_service.policy_for("postgres:15"),
             ContainerPolicy::Reject
@@ -1069,7 +1222,8 @@ mod tests {
 
     #[test]
     fn should_match_longest_segment_boundary_prefix() {
-        let mut service = ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything);
+        let mut service =
+            ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything).unwrap();
 
         let quay_root = Sha256Digest::hash(b"quay.io");
         service
@@ -1129,7 +1283,8 @@ mod tests {
         let mut service = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-        );
+        )
+        .unwrap();
         let id = Sha256Digest::hash(b"quay.io/my-org");
         let key_id = Sha256Digest::hash(&leaf_cert_der);
 
@@ -1211,7 +1366,8 @@ mod tests {
 
     #[test]
     fn should_assemble_incremental_events_and_handle_unsets() {
-        let mut service = ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything);
+        let mut service =
+            ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything).unwrap();
         let id = Sha256Digest::hash(b"docker.io");
 
         let (outcome, snap) = service.apply_event(type_event(id, Some("Reject"))).unwrap();
@@ -1292,7 +1448,8 @@ mod tests {
 
     #[tokio::test]
     async fn should_keep_error_status_on_partial_invalid_rule_and_missing_key_during_sync() {
-        let mut service = ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything);
+        let mut service =
+            ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything).unwrap();
         let mut device = MockDeviceClient::new();
         let mut seq = Sequence::new();
 
@@ -1494,7 +1651,7 @@ mod tests {
         let deployment_id = Uuid::new_v4();
         let image = create_image_req(deployment_id);
 
-        let policies = ImagePolicyService::new(DefaultContainerPolicy::Reject);
+        let policies = ImagePolicyService::new(DefaultContainerPolicy::Reject).unwrap();
 
         let mut client = Docker::connect().await.unwrap();
         let mut device = MockDeviceClient::new();
@@ -1541,7 +1698,7 @@ mod tests {
         let mut image = create_image_req(deployment_id);
         image.pull_policy = Some("IfNotPresent".to_string());
 
-        let policies = ImagePolicyService::new(DefaultContainerPolicy::Reject);
+        let policies = ImagePolicyService::new(DefaultContainerPolicy::Reject).unwrap();
 
         let mut client = Docker::connect().await.unwrap();
         let mut device = MockDeviceClient::new();
@@ -1921,7 +2078,7 @@ mod tests {
     #[tokio::test]
     async fn should_pull_signed_image_pinned_by_digest_and_reject_unsigned_image() {
         use crate::requests::{ReqUuid, image::CreateImage};
-        use crate::service::sigstore::tests::{MockCosignProvider, make_layer_signed_by_pem_key};
+        use crate::service::sigstore::tests::make_layer_signed_by_pem_key;
         use bollard::models::ImageInspect;
         use futures::{StreamExt, stream};
 
@@ -1942,15 +2099,19 @@ mod tests {
         let key_id = crate::requests::public_key::tests::key_id_for(&pub_der);
         let reg_id = registry_id_for("quay.io/my-org");
 
-        let cosign_provider = MockCosignProvider::default();
-        cosign_provider.insert(signed_ref, verified_digest, vec![signed_layer]);
-        cosign_provider.insert(unsigned_ref, unsigned_digest, Vec::new());
-
-        let policies = ImagePolicyService::with_cosign_provider(
+        let policies = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-            cosign_provider,
-        );
+        )
+        .unwrap();
+        policies
+            .verifier
+            .client()
+            .insert(signed_ref, verified_digest, vec![signed_layer]);
+        policies
+            .verifier
+            .client()
+            .insert(unsigned_ref, unsigned_digest, Vec::new());
 
         let signed_img_req = CreateImage {
             id: ReqUuid(Uuid::new_v4()),
@@ -2187,7 +2348,7 @@ mod tests {
     #[tokio::test]
     async fn should_reevaluate_pulled_images_for_signed_by_policy_and_key_updates() {
         use crate::requests::{ReqUuid, image::CreateImage};
-        use crate::service::sigstore::tests::{MockCosignProvider, make_layer_signed_by_pem_key};
+        use crate::service::sigstore::tests::make_layer_signed_by_pem_key;
         use bollard::models::ImageInspect;
         use edgehog_store::models::containers::image::ImageStatus;
 
@@ -2206,14 +2367,13 @@ mod tests {
         let key_id = crate::requests::public_key::tests::key_id_for(&pub_der);
         let reg_id = registry_id_for("quay.io/my-org");
 
-        let cosign_provider = MockCosignProvider::default();
-        cosign_provider.insert(img_ref, manifest_digest, vec![signed_layer]);
-
-        let policies = ImagePolicyService::with_cosign_provider(
+        let policies = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-            cosign_provider.clone(),
-        );
+        )
+        .unwrap();
+        let cosign_provider = policies.verifier.client().clone();
+        cosign_provider.insert(img_ref, manifest_digest, vec![signed_layer]);
 
         let inspect = ImageInspect {
             id: Some("sha256:cached-id".to_string()),
@@ -2333,7 +2493,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_verify_pulled_image_against_registry_without_caching() {
-        use crate::service::sigstore::tests::{MockCosignProvider, make_layer_signed_by_pem_key};
+        use crate::service::sigstore::tests::make_layer_signed_by_pem_key;
         use bollard::models::ImageInspect;
 
         let img_ref = "quay.io/my-org/app:1.0";
@@ -2345,14 +2505,13 @@ mod tests {
         let key_id = crate::requests::public_key::tests::key_id_for(&pub_der);
         let reg_id = registry_id_for("quay.io/my-org");
 
-        let cosign_provider = MockCosignProvider::default();
-        cosign_provider.insert(img_ref, manifest_digest, Vec::new());
-
-        let mut policies = ImagePolicyService::with_cosign_provider(
+        let mut policies = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-            cosign_provider.clone(),
-        );
+        )
+        .unwrap();
+        let cosign_provider = policies.verifier.client().clone();
+        cosign_provider.insert(img_ref, manifest_digest, Vec::new());
 
         policies
             .keys
@@ -2407,7 +2566,7 @@ mod tests {
         let deployment_id = Uuid::new_v4();
         let image_id = Uuid::new_v4();
 
-        let policies = ImagePolicyService::new(DefaultContainerPolicy::Reject);
+        let policies = ImagePolicyService::new(DefaultContainerPolicy::Reject).unwrap();
         let client = Docker::connect().await.unwrap();
         let mut device = MockDeviceClient::new();
         let mut seq = Sequence::new();
@@ -2513,7 +2672,8 @@ mod tests {
         let mut service = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-        );
+        )
+        .unwrap();
         let mut device = MockDeviceClient::new();
         let mut seq = Sequence::new();
 
@@ -2652,7 +2812,7 @@ mod tests {
     #[tokio::test]
     async fn should_pull_signed_image_using_initial_cert_from_truststore() {
         use crate::requests::{ReqUuid, image::CreateImage};
-        use crate::service::sigstore::tests::{MockCosignProvider, make_layer_signed_by_pem_key};
+        use crate::service::sigstore::tests::make_layer_signed_by_pem_key;
         use bollard::models::ImageInspect;
         use futures::{StreamExt, stream};
 
@@ -2676,15 +2836,19 @@ mod tests {
         let key_id = Sha256Digest::hash(&leaf_cert_der);
         let reg_id = registry_id_for("quay.io/my-org");
 
-        let cosign_provider = MockCosignProvider::default();
-        cosign_provider.insert(signed_ref, verified_digest, vec![signed_layer]);
-        cosign_provider.insert(unsigned_ref, unsigned_digest, Vec::new());
-
-        let policies = ImagePolicyService::with_cosign_provider(
+        let policies = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-            cosign_provider,
-        );
+        )
+        .unwrap();
+        policies
+            .verifier
+            .client()
+            .insert(signed_ref, verified_digest, vec![signed_layer]);
+        policies
+            .verifier
+            .client()
+            .insert(unsigned_ref, unsigned_digest, Vec::new());
 
         let signed_img_req = CreateImage {
             id: ReqUuid(Uuid::new_v4()),

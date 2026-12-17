@@ -225,7 +225,8 @@ impl PublicKeyTable {
 
 impl ImagePolicyService {
     /// Fetches stored `PublicKey` and `AvailablePublicKeys` properties, applies stored keys into
-    /// [`PublicKeyTable`], and returns the remaining `available_keys` set.
+    /// [`PublicKeyTable`], and returns the remaining `removed_keys` set. Keys that were available
+    /// before that are now unset by astarte.
     pub(super) async fn sync_stored_public_keys<D>(
         &mut self,
         device: &mut D,
@@ -257,23 +258,24 @@ impl ImagePolicyService {
     pub(super) async fn reconcile_available_public_keys<D>(
         &self,
         device: &mut D,
-        mut available_keys: HashSet<Sha256Digest>,
+        mut removed_keys: HashSet<Sha256Digest>,
     ) where
         D: Client + Send + Sync + 'static,
     {
         // Compute referenced keys missing from PublicKeyTable
         let missing_referenced_keys: HashSet<Sha256Digest> = self
+            .snapshot
             .matcher
             .referenced_keys()
             .filter(|k| !self.keys.contains(k))
             .collect();
 
         for missing_key in &missing_referenced_keys {
-            available_keys.remove(missing_key);
+            removed_keys.remove(missing_key);
         }
 
         // Unset stale AvailablePublicKeys properties
-        for stale_key_id in available_keys {
+        for stale_key_id in removed_keys {
             if !self.keys.contains(&stale_key_id) {
                 AvailablePublicKey::new(stale_key_id).unset(device).await;
             }
@@ -305,7 +307,7 @@ impl ImagePolicyService {
     {
         let key_id = key.key_id;
         let was_present = self.keys.get_verifier(&key_id).is_some();
-        let is_referenced = self.matcher.is_key_referenced(&key_id);
+        let is_referenced = self.snapshot.matcher.is_key_referenced(&key_id);
 
         match self.keys.apply_event(key, self.truststore.as_ref()) {
             Ok(KeyApplyOutcome::Present(_verifier)) => {
@@ -575,7 +577,8 @@ mod tests {
         let mut service = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-        );
+        )
+        .unwrap();
         let mut device = MockDeviceClient::new();
         let mut seq = Sequence::new();
 
@@ -793,7 +796,8 @@ mod tests {
         let policies = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-        );
+        )
+        .unwrap();
         let key_id = crate::requests::public_key::tests::key_id_for(&raw_key_der);
 
         let client = Docker::connect().await.unwrap();
@@ -953,7 +957,8 @@ mod tests {
         let mut service = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-        );
+        )
+        .unwrap();
         assert!(service.keys.contains(&ca_key_id));
         assert!(!service.keys.is_present(&ca_key_id));
         assert_eq!(
@@ -1066,7 +1071,8 @@ mod tests {
         let mut service = ImagePolicyService::with_truststore(
             DefaultContainerPolicy::InsecureAcceptAnything,
             Some(truststore),
-        );
+        )
+        .unwrap();
         let mut device = MockDeviceClient::new();
         let mut seq = Sequence::new();
 
@@ -1231,7 +1237,8 @@ mod tests {
 
     #[tokio::test]
     async fn should_keep_missing_available_public_key_while_another_policy_references_it() {
-        let mut service = ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything);
+        let mut service =
+            ImagePolicyService::new(DefaultContainerPolicy::InsecureAcceptAnything).unwrap();
         let mut device = MockDeviceClient::new();
         let mut seq = Sequence::new();
 

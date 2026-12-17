@@ -121,7 +121,7 @@ pub(crate) struct Context<'a, D> {
     pub(crate) device: &'a mut D,
     pub(crate) client: &'a Docker,
     pub(crate) store_dir: &'a std::path::Path,
-    pub(crate) policies: &'a ImagePolicyService,
+    pub(crate) policies: &'a mut ImagePolicyService,
 }
 
 /// State of the object for the request.

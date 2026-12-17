@@ -285,6 +285,6 @@ default = "Reject"
             }
         );
 
-        let _service = ImagePolicyService::with_truststore(args.policies.default, None);
+        let _service = ImagePolicyService::with_truststore(args.policies.default, None).unwrap();
     }
 }

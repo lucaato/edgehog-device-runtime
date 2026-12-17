@@ -254,14 +254,14 @@ mod tests {
             AvailableNetworkStatus::Error,
         );
 
-        let policies = ImagePolicyService::default();
+        let mut policies = ImagePolicyService::default();
         let ctx = Context {
             id,
             store: &mut store,
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &policies,
+            policies: &mut policies,
         };
 
         let err = NetworkResource::up(ctx).await.unwrap_err();

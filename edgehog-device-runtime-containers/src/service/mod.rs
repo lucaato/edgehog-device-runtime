@@ -143,7 +143,7 @@ impl<D> Service<D> {
             device: &mut self.device,
             client: &self.client,
             store_dir: &self.store_dir,
-            policies: &self.policies,
+            policies: &mut self.policies,
         }
     }
 

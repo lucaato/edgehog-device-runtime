@@ -107,7 +107,25 @@ where
         None => None,
     };
 
-    let policies = ImagePolicyService::with_truststore(config.policies.default, truststore);
+    let policies = match ImagePolicyService::with_truststore(config.policies.default, truststore) {
+        Ok(policies) => policies,
+        Err(error) => {
+            error!(
+                error = format!("{:#}", eyre::Report::new(error)),
+                "couldn't initialize container image policy service"
+            );
+
+            if config.required {
+                return Err(eyre!(
+                    "container runtime is required, but couldn't initialize image policy service"
+                ));
+            } else {
+                debug!("container runtime not required in config");
+
+                return Ok(None);
+            }
+        }
+    };
     let housekeeping = config.housekeeping;
 
     // Try to connect to docker or fail.

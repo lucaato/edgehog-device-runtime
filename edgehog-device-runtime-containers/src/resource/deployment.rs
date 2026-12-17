@@ -171,7 +171,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         Deployment::publish(&mut ctx).await.unwrap();
@@ -197,7 +197,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &fixture.policies,
+            policies: &mut fixture.policies,
         };
 
         Deployment::unset(&mut ctx).await.unwrap();

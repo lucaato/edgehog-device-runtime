@@ -54,8 +54,8 @@ INSECURE_REGISTRY="${INSECURE_REGISTRY:-0}"                # 1 = registry speaks
 TAG="${TAG:-latest}"
 SIGNER_EMAIL="${SIGNER_EMAIL:-signer@edgehog.io}"
 
-REGISTRY_USERNAME="${REGISTRY_USERNAME-testuser}"
-REGISTRY_PASSWORD="${REGISTRY_PASSWORD-testpassword}"
+# REGISTRY_USERNAME="${REGISTRY_USERNAME-testuser}"
+# REGISTRY_PASSWORD="${REGISTRY_PASSWORD-testpassword}"
 
 WORKDIR="${WORKDIR:-$(pwd)/.tmp/signing}"
 CERTS_DIR="$WORKDIR/certs"
@@ -67,12 +67,12 @@ COSIGN_REGISTRY_ARGS=()
 if [[ "$INSECURE_REGISTRY" == "1" ]]; then
     COSIGN_REGISTRY_ARGS+=(--allow-http-registry)
 fi
-if [[ -n "$REGISTRY_USERNAME" || -n "$REGISTRY_PASSWORD" ]]; then
-    COSIGN_REGISTRY_ARGS+=(
-        --registry-username "$REGISTRY_USERNAME"
-        --registry-password "$REGISTRY_PASSWORD"
-    )
-fi
+# if [[ -n "$REGISTRY_USERNAME" || -n "$REGISTRY_PASSWORD" ]]; then
+#     COSIGN_REGISTRY_ARGS+=(
+#         --registry-username "$REGISTRY_USERNAME"
+#         --registry-password "$REGISTRY_PASSWORD"
+#     )
+# fi
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -185,13 +185,13 @@ log "Pushing $TARGET_IMAGE"
 "$RUNTIME" pull "$SOURCE_IMAGE"
 "$RUNTIME" tag "$SOURCE_IMAGE" "$TARGET_IMAGE"
 
-if [[ -n "$REGISTRY_USERNAME" || -n "$REGISTRY_PASSWORD" ]]; then
-    LOGIN_ARGS=(--username "$REGISTRY_USERNAME" --password-stdin)
-    if [[ "$RUNTIME" == "podman" && "$INSECURE_REGISTRY" == "1" ]]; then
-        LOGIN_ARGS+=(--tls-verify=false)
-    fi
-    printf '%s\n' "$REGISTRY_PASSWORD" | "$RUNTIME" login "${LOGIN_ARGS[@]}" "$REGISTRY"
-fi
+# if [[ -n "$REGISTRY_USERNAME" || -n "$REGISTRY_PASSWORD" ]]; then
+#     LOGIN_ARGS=(--username "$REGISTRY_USERNAME" --password-stdin)
+#     if [[ "$RUNTIME" == "podman" && "$INSECURE_REGISTRY" == "1" ]]; then
+#         LOGIN_ARGS+=(--tls-verify=false)
+#     fi
+#     printf '%s\n' "$REGISTRY_PASSWORD" | "$RUNTIME" login "${LOGIN_ARGS[@]}" "$REGISTRY"
+# fi
 
 # Take the digest from what the registry reported for THIS push. (Reading it
 # back from the local image's RepoDigests can return an entry from an earlier
