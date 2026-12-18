@@ -6,7 +6,7 @@
       "data": {
         "id": "fb28e4ff-006d-4688-947a-eb792d750484",
         "deploymentId": "b25dcb96-bafd-41a3-8a4b-4712eb3da81e",
-        "reference": "docker.io/library/httpd:alpine",
+        "reference": "docker.io/library/alpine",
         "registryAuth": ""
       }
     },
@@ -20,28 +20,7 @@
         "networkIds": [],
         "volumeIds": [],
         "deviceMappingIds": [],
-        "hostname": "",
-        "restartPolicy": "",
-        "env": [],
-        "binds": [],
-        "portBindings": ["9000:80"],
-        "networkMode": "bridge",
-        "extraHosts": [],
-        "capAdd": [],
-        "capDrop": [],
-        "cpuPeriod": -1,
-        "cpuQuota": -1,
-        "cpuRealtimePeriod": -1,
-        "cpuRealtimeRuntime": -1,
-        "memory": -1,
-        "memoryReservation": -1,
-        "memorySwap": -2,
-        "memorySwappiness": -1,
-        "volumeDriver": "",
-        "storageOpt": [],
-        "readOnlyRootfs": false,
-        "tmpfs": [],
-        "privileged": false
+        "cmd": ["sh", "-c", "while true; do true; done"]
       }
     },
     {

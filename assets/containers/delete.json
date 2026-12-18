@@ -2,7 +2,7 @@
   "events": [
     {
       "interface": "io.edgehog.devicemanager.apps.DeploymentCommand",
-      "path": "/6a9b6d3c-4894-4fd0-af1d-44b326282c19/command",
+      "path": "/b25dcb96-bafd-41a3-8a4b-4712eb3da81e/command",
       "data": "Delete"
     }
   ]
