@@ -327,6 +327,138 @@ struct PublicKeyStore {
     keys: PublicKeyTable,
 }
 
+/// Read-only view over the active policy matcher and signing keys, paired with the Cosign
+/// verifier, used to evaluate image pulls and verify already-pulled images.
+#[derive(Debug)]
+pub(crate) struct PullPolicyEvaluator<'a> {
+    snapshot: &'a PolicySnapshot,
+    keys: &'a PublicKeyTable,
+    verifier: &'a mut CosignVerifier,
+}
+
+impl PullPolicyEvaluator<'_> {
+    /// Reborrows this evaluator for a shorter lifetime.
+    pub(crate) fn reborrow(&mut self) -> PullPolicyEvaluator<'_> {
+        PullPolicyEvaluator {
+            snapshot: self.snapshot,
+            keys: self.keys,
+            verifier: self.verifier,
+        }
+    }
+
+    /// Returns `Some(bool)` when the `/verified` outcome for `policy` is known without inspecting
+    /// local image digests (`InsecureAcceptAnything -> true`, `Reject -> false`, or
+    /// `SignedBy(key_id)` when `key_id` has no valid `Present` verifier -> `false`).
+    pub(crate) fn known_verified(&self, policy: ContainerPolicy) -> Option<bool> {
+        match policy {
+            ContainerPolicy::InsecureAcceptAnything => Some(true),
+            ContainerPolicy::Reject => Some(false),
+            ContainerPolicy::SignedBy(key_id) => {
+                self.keys.get_verifier(&key_id).is_none().then_some(false)
+            }
+        }
+    }
+
+    /// Resolves the [`ContainerPolicy`] for `image_reference`.
+    pub(crate) fn policy_for(&self, image_reference: &str) -> ContainerPolicy {
+        self.snapshot.policy_for(image_reference)
+    }
+
+    /// Evaluates whether `image` may be pulled under the active policy, performing remote Sigstore
+    /// verification before any layers are downloaded when governed by `SignedBy`.
+    pub(crate) async fn evaluate_pull(
+        &mut self,
+        image: &Image,
+    ) -> Result<PullDecision, PullPolicyError> {
+        match self.policy_for(&image.reference) {
+            ContainerPolicy::InsecureAcceptAnything => Ok(PullDecision::Allow),
+            ContainerPolicy::Reject => Err(PullPolicyError::Rejected),
+            ContainerPolicy::SignedBy(key_id) => {
+                let Some(verifier) = self.keys.get_verifier(&key_id) else {
+                    warn!(
+                        %key_id,
+                        reference = %image.reference,
+                        "signing key required by policy is not available, rejecting image pull"
+                    );
+                    return Err(PullPolicyError::MissingSigningKey(key_id));
+                };
+
+                let credentials = image
+                    .docker_credentials()
+                    .map_err(SignatureError::RegistryAuth)?;
+
+                let manifest_digest = self
+                    .verifier
+                    .verify_for_pull(&image.reference, credentials, verifier)
+                    .await?;
+
+                Ok(PullDecision::Verified { manifest_digest })
+            }
+        }
+    }
+
+    /// Evaluates `/verified` (`AvailableImages`) for an already-pulled local image.
+    pub(crate) async fn verify_pulled_image(
+        &mut self,
+        image: &Image,
+        inspect: &ImageInspect,
+    ) -> bool {
+        match self.policy_for(&image.reference) {
+            ContainerPolicy::InsecureAcceptAnything => true,
+            ContainerPolicy::Reject => false,
+            ContainerPolicy::SignedBy(key_id) => {
+                let Some(verifier) = self.keys.get_verifier(&key_id) else {
+                    debug!(
+                        %key_id,
+                        reference = %image.reference,
+                        "signing key required by policy is not available for pulled image verification"
+                    );
+                    return false;
+                };
+
+                let Some(manifest_digest_str) =
+                    extract_local_manifest_digest(&image.reference, inspect)
+                else {
+                    debug!(
+                        reference = %image.reference,
+                        "pulled image has no registry manifest digest for SignedBy verification"
+                    );
+                    return false;
+                };
+
+                let Ok(credentials) = image.docker_credentials() else {
+                    warn!(
+                        reference = %image.reference,
+                        "couldn't decode registry credentials while verifying pulled image"
+                    );
+                    return false;
+                };
+
+                match self
+                    .verifier
+                    .verify_manifest_digest(
+                        &image.reference,
+                        &manifest_digest_str,
+                        credentials,
+                        verifier,
+                    )
+                    .await
+                {
+                    Ok(verified) => verified,
+                    Err(error) => {
+                        warn!(
+                            error = format!("{error:#}"),
+                            reference = %image.reference,
+                            "couldn't verify pulled image signature against registry"
+                        );
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Manages dynamic container image pull policies, public keys, and signature verification.
 #[derive(Debug)]
 pub struct ImagePolicyService {
@@ -590,121 +722,25 @@ impl ImagePolicyService {
         Ok((outcome, Some(previous)))
     }
 
+    /// Returns a [`PullPolicyEvaluator`] borrowing the active policy snapshot, signing keys, and
+    /// Sigstore verifier.
+    pub(crate) fn evaluator(&mut self) -> PullPolicyEvaluator<'_> {
+        PullPolicyEvaluator {
+            snapshot: &self.snapshot,
+            keys: &self.keys,
+            verifier: &mut self.verifier,
+        }
+    }
+
     /// Returns the current [`ImagePolicyStatus`] for `id`, or `None` if all fields are unset.
     pub(crate) fn status(&self, id: &Sha256Digest) -> Option<ImagePolicyStatus> {
         self.table.status(id)
     }
 
-    /// Returns `Some(bool)` when the `/verified` outcome for `policy` is known without inspecting
-    /// local image digests (`InsecureAcceptAnything -> true`, `Reject -> false`, or
-    /// `SignedBy(key_id)` when `key_id` has no valid `Present` verifier -> `false`).
-    pub(crate) fn known_verified(&self, policy: ContainerPolicy) -> Option<bool> {
-        match policy {
-            ContainerPolicy::InsecureAcceptAnything => Some(true),
-            ContainerPolicy::Reject => Some(false),
-            ContainerPolicy::SignedBy(key_id) => {
-                self.keys.get_verifier(&key_id).is_none().then_some(false)
-            }
-        }
-    }
-
     /// Resolves the [`ContainerPolicy`] for `image_reference`.
+    #[cfg(test)]
     pub(crate) fn policy_for(&self, image_reference: &str) -> ContainerPolicy {
         self.snapshot.policy_for(image_reference)
-    }
-
-    /// Evaluates whether `image` may be pulled under the active policy, performing remote Sigstore
-    /// verification before any layers are downloaded when governed by `SignedBy`.
-    pub(crate) async fn evaluate_pull(
-        &mut self,
-        image: &Image,
-    ) -> Result<PullDecision, PullPolicyError> {
-        match self.policy_for(&image.reference) {
-            ContainerPolicy::InsecureAcceptAnything => Ok(PullDecision::Allow),
-            ContainerPolicy::Reject => Err(PullPolicyError::Rejected),
-            ContainerPolicy::SignedBy(key_id) => {
-                let Some(verifier) = self.keys.get_verifier(&key_id) else {
-                    warn!(
-                        %key_id,
-                        reference = %image.reference,
-                        "signing key required by policy is not available, rejecting image pull"
-                    );
-                    return Err(PullPolicyError::MissingSigningKey(key_id));
-                };
-
-                let credentials = image
-                    .docker_credentials()
-                    .map_err(SignatureError::RegistryAuth)?;
-
-                let manifest_digest = self
-                    .verifier
-                    .verify_for_pull(&image.reference, credentials, verifier)
-                    .await?;
-
-                Ok(PullDecision::Verified { manifest_digest })
-            }
-        }
-    }
-
-    /// Evaluates `/verified` (`AvailableImages`) for an already-pulled local image.
-    pub(crate) async fn verify_pulled_image(
-        &mut self,
-        image: &Image,
-        inspect: &ImageInspect,
-    ) -> bool {
-        match self.policy_for(&image.reference) {
-            ContainerPolicy::InsecureAcceptAnything => true,
-            ContainerPolicy::Reject => false,
-            ContainerPolicy::SignedBy(key_id) => {
-                let Some(verifier) = self.keys.get_verifier(&key_id) else {
-                    debug!(
-                        %key_id,
-                        reference = %image.reference,
-                        "signing key required by policy is not available for pulled image verification"
-                    );
-                    return false;
-                };
-
-                let Some(manifest_digest_str) =
-                    extract_local_manifest_digest(&image.reference, inspect)
-                else {
-                    debug!(
-                        reference = %image.reference,
-                        "pulled image has no registry manifest digest for SignedBy verification"
-                    );
-                    return false;
-                };
-
-                let Ok(credentials) = image.docker_credentials() else {
-                    warn!(
-                        reference = %image.reference,
-                        "couldn't decode registry credentials while verifying pulled image"
-                    );
-                    return false;
-                };
-
-                match self
-                    .verifier
-                    .verify_manifest_digest(
-                        &image.reference,
-                        &manifest_digest_str,
-                        credentials,
-                        verifier,
-                    )
-                    .await
-                {
-                    Ok(verified) => verified,
-                    Err(error) => {
-                        warn!(
-                            error = format!("{error:#}"),
-                            reference = %image.reference,
-                            "couldn't verify pulled image signature against registry"
-                        );
-                        false
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1327,6 +1363,7 @@ mod tests {
         );
         assert!(matches!(
             service
+                .evaluator()
                 .evaluate_pull(&Image::new(None, "quay.io/my-org/app:1.0", None))
                 .await,
             Err(PullPolicyError::MissingSigningKey(k)) if k == key_id
@@ -1358,6 +1395,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             service
+                .evaluator()
                 .evaluate_pull(&Image::new(None, "quay.io/my-org/app:1.0", None))
                 .await,
             Err(PullPolicyError::MissingSigningKey(k)) if k == ca_key_id
@@ -1559,6 +1597,7 @@ mod tests {
         );
         assert!(matches!(
             service
+                .evaluator()
                 .evaluate_pull(&Image::new(None, "quay.io/signed-org/app:1.0", None))
                 .await,
             Err(PullPolicyError::MissingSigningKey(k)) if k == missing_key_id
@@ -2542,18 +2581,18 @@ mod tests {
         };
 
         // 1. Unsigned initially -> false, and NOT cached
-        assert!(!policies.verify_pulled_image(&image, &inspect).await);
+        assert!(!policies.evaluator().verify_pulled_image(&image, &inspect).await);
         assert_eq!(cosign_provider.call_count(), 1);
-        assert!(!policies.verify_pulled_image(&image, &inspect).await);
+        assert!(!policies.evaluator().verify_pulled_image(&image, &inspect).await);
         assert_eq!(cosign_provider.call_count(), 2);
 
         // 2. Signature is later pushed -> true, and subsequent calls keep checking the registry
         let signed_layer = make_layer_signed_by_pem_key(&leaf_key_pem, img_ref, manifest_digest);
         cosign_provider.insert(img_ref, manifest_digest, vec![signed_layer]);
 
-        assert!(policies.verify_pulled_image(&image, &inspect).await);
+        assert!(policies.evaluator().verify_pulled_image(&image, &inspect).await);
         assert_eq!(cosign_provider.call_count(), 3);
-        assert!(policies.verify_pulled_image(&image, &inspect).await);
+        assert!(policies.evaluator().verify_pulled_image(&image, &inspect).await);
         assert_eq!(cosign_provider.call_count(), 4);
     }
 

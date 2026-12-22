@@ -646,7 +646,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         SecretRefResource::publish(&mut ctx).await.unwrap();
@@ -693,7 +693,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         SecretRefResource::publish(&mut ctx).await.unwrap();
@@ -724,7 +724,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         let mut resource = SecretRefResource::up(ctx).await.unwrap();
@@ -744,7 +744,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
         let err = resource.create(&mut ctx2).await.unwrap_err();
         match err {
@@ -792,7 +792,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         SecretRefResource::down(ctx).await.unwrap();
@@ -828,7 +828,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         SecretRefResource::unset(&mut ctx).await.unwrap();
@@ -894,7 +894,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         let resource = SecretRefResource::up(ctx).await.unwrap();
@@ -908,7 +908,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         let bind = resource.to_container_bind(&ctx2).await.unwrap();
@@ -945,7 +945,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         let err = resource.to_container_bind(&ctx).await.unwrap_err();
@@ -1007,7 +1007,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretRefResource::up(ctx).await.unwrap();
@@ -1054,7 +1054,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         SecretRefResource::up(ctx).await.unwrap();
@@ -1088,7 +1088,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
         let err = SecretRefResource::fetch(&mut ctx).await.unwrap_err();
         assert!(matches!(
@@ -1112,7 +1112,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
         let err = SecretRefResource::fetch(&mut ctx2).await.unwrap_err();
         assert!(matches!(
@@ -1177,7 +1177,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretRefResource::up(ctx).await.unwrap_err();
@@ -1220,7 +1220,7 @@ mod tests {
             device: &mut fixture.device,
             client: &fixture.client,
             store_dir: fixture.tempdir.path(),
-            policies: &mut fixture.policies,
+            pull_policy: fixture.policies.evaluator(),
         };
 
         SecretRefResource::down(ctx).await.unwrap_err();
@@ -1258,7 +1258,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretRefResource::publish(&mut ctx).await.unwrap();
@@ -1301,7 +1301,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretRefResource::teardown(ctx).await.unwrap();

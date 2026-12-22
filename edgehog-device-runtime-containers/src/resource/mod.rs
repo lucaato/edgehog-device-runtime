@@ -31,7 +31,7 @@ use crate::{
     Client as Docker,
     error::DockerError,
     properties::{Client, PropertyError},
-    service::{image_policy::ImagePolicyService, sigstore::SignatureError},
+    service::{image_policy::PullPolicyEvaluator, sigstore::SignatureError},
     store::{StateStore, StoreError},
 };
 
@@ -121,7 +121,7 @@ pub(crate) struct Context<'a, D> {
     pub(crate) device: &'a mut D,
     pub(crate) client: &'a Docker,
     pub(crate) store_dir: &'a std::path::Path,
-    pub(crate) policies: &'a mut ImagePolicyService,
+    pub(crate) pull_policy: PullPolicyEvaluator<'a>,
 }
 
 /// State of the object for the request.
@@ -274,7 +274,7 @@ where
             device: ctx.device,
             client: ctx.client,
             store_dir: ctx.store_dir,
-            policies: ctx.policies,
+            pull_policy: ctx.pull_policy.reborrow(),
         })
         .await?;
 

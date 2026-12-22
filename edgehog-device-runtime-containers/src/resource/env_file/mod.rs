@@ -229,7 +229,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tmp.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         EnvFileResource::check(&mut ctx).await.unwrap();

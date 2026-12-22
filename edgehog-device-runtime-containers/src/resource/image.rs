@@ -96,7 +96,7 @@ where
 
         if let Some(inspect_image) = image_inspect {
             let verified = ctx
-                .policies
+                .pull_policy
                 .verify_pulled_image(&resource.image, &inspect_image)
                 .await;
             let image = AvailableImage::with_inspect(&ctx.id, inspect_image, verified);
@@ -135,7 +135,7 @@ where
     }
 
     async fn create(&mut self, ctx: &mut Context<'_, D>) -> Result<()> {
-        let pull_decision = match ctx.policies.evaluate_pull(&self.image).await {
+        let pull_decision = match ctx.pull_policy.evaluate_pull(&self.image).await {
             Ok(decision) => decision,
             Err(PullPolicyError::Rejected) => {
                 return Err(ResourceError::ImageRejected {

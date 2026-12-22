@@ -261,7 +261,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         let err = NetworkResource::up(ctx).await.unwrap_err();

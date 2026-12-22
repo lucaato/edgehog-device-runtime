@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::resource::network_options::NetworkOptionsResource;
 use crate::service::image_policy::{
-    ContainerPolicy, ImagePolicyService, PolicySnapshot, PublicKeyUpdate,
+    ContainerPolicy, ImagePolicyService, PolicySnapshot, PublicKeyUpdate, PullPolicyEvaluator,
 };
 use crate::{
     Docker,
@@ -104,6 +104,13 @@ where
     }
 }
 
+/// Scope of pulled images to re-evaluate after a policy or public key change.
+enum ReevaluateScope<'a> {
+    All,
+    PolicyDiff(&'a PolicySnapshot),
+    SigningKey(Sha256Digest),
+}
+
 /// Manages the state of the Nodes.
 ///
 /// It handles the events received from Astarte, storing and updating the new container resources
@@ -143,7 +150,7 @@ impl<D> Service<D> {
             device: &mut self.device,
             client: &self.client,
             store_dir: &self.store_dir,
-            policies: &mut self.policies,
+            pull_policy: self.policies.evaluator(),
         }
     }
 
@@ -156,7 +163,7 @@ impl<D> Service<D> {
         self.policies
             .sync_policies_and_keys(&mut self.device)
             .await?;
-        self.reevaluate_pulled_images(None).await;
+        self.reevaluate_pulled_images(ReevaluateScope::All).await;
 
         self.publish_received().await?;
 
@@ -383,14 +390,15 @@ impl<D> Service<D> {
             .handle_image_policy(&mut self.device, policy)
             .await
         {
-            self.reevaluate_pulled_images(Some(&prev)).await;
+            self.reevaluate_pulled_images(ReevaluateScope::PolicyDiff(&prev))
+                .await;
         }
     }
 
     /// Re-evaluates already-pulled images against the active [`ImagePolicyService`] and publishes
     /// `/%{image_id}/verified` on `AvailableImages` for each image whose status changed.
     #[instrument(skip_all)]
-    async fn reevaluate_pulled_images(&mut self, prev: Option<&PolicySnapshot>)
+    async fn reevaluate_pulled_images(&mut self, scope: ReevaluateScope<'_>)
     where
         D: Client + Send + Sync + 'static,
     {
@@ -406,59 +414,58 @@ impl<D> Service<D> {
             }
         };
 
-        for (id, reference) in images {
-            let cur_policy = self.policies.policy_for(&reference);
-            let prev_policy = prev.map(|p| p.policy_for(&reference));
-            if prev_policy == Some(cur_policy) {
-                continue;
-            }
-
-            let prev_static = prev_policy.and_then(|p| p.static_verified());
-            self.evaluate_and_publish_verified(id, cur_policy, prev_static)
-                .await;
-        }
-    }
-
-    /// Re-evaluates already-pulled images governed by `SignedBy(key_id)` when `key_id`'s
-    /// availability changes.
-    #[instrument(skip_all)]
-    async fn reevaluate_pulled_images_for_key(&mut self, key_id: Sha256Digest)
-    where
-        D: Client + Send + Sync + 'static,
-    {
-        let images = match self.store.load_pulled_images().await {
-            Ok(images) => images,
-            Err(err) => {
-                error!(
-                    error = %eyre::Report::new(err),
-                    "couldn't load pulled images to re-evaluate key update"
-                );
-
-                return;
-            }
-        };
+        let mut evaluator = self.policies.evaluator();
 
         for (id, reference) in images {
-            let cur_policy = self.policies.policy_for(&reference);
-            if cur_policy == ContainerPolicy::SignedBy(key_id) {
-                self.evaluate_and_publish_verified(id, cur_policy, None)
-                    .await;
-            }
+            let cur_policy = evaluator.policy_for(&reference);
+
+            let prev_static = match scope {
+                ReevaluateScope::All => None,
+                ReevaluateScope::PolicyDiff(prev) => {
+                    let prev_policy = prev.policy_for(&reference);
+                    if prev_policy == cur_policy {
+                        continue;
+                    }
+
+                    prev_policy.static_verified()
+                }
+                ReevaluateScope::SigningKey(key_id) => {
+                    if cur_policy != ContainerPolicy::SignedBy(key_id) {
+                        continue;
+                    }
+
+                    None
+                }
+            };
+
+            Self::evaluate_and_publish_verified(
+                &self.store,
+                &self.client,
+                &mut self.device,
+                &mut evaluator,
+                id,
+                cur_policy,
+                prev_static,
+            )
+            .await;
         }
     }
 
     async fn evaluate_and_publish_verified(
-        &mut self,
+        store: &StateStore,
+        client: &Docker,
+        device: &mut D,
+        evaluator: &mut PullPolicyEvaluator<'_>,
         id: Uuid,
         cur_policy: ContainerPolicy,
         prev_static: Option<bool>,
     ) where
         D: Client + Send + Sync + 'static,
     {
-        let verified = match self.policies.known_verified(cur_policy) {
+        let verified = match evaluator.known_verified(cur_policy) {
             Some(v) => v,
             None => {
-                let Some(mut img_res) = (match self.store.find_image(id).await {
+                let Some(mut img_res) = (match store.find_image(id).await {
                     Ok(res) => res,
                     Err(err) => {
                         error!(
@@ -472,12 +479,8 @@ impl<D> Service<D> {
                     return;
                 };
 
-                match img_res.image.inspect(&self.client).await {
-                    Ok(Some(inspect)) => {
-                        self.policies
-                            .verify_pulled_image(&img_res.image, &inspect)
-                            .await
-                    }
+                match img_res.image.inspect(client).await {
+                    Ok(Some(inspect)) => evaluator.verify_pulled_image(&img_res.image, &inspect).await,
                     Ok(None) => return,
                     Err(err) => {
                         error!(
@@ -495,10 +498,7 @@ impl<D> Service<D> {
             return;
         }
 
-        if let Err(err) = AvailableImage::new(&id)
-            .send_verified(&mut self.device, verified)
-            .await
-        {
+        if let Err(err) = AvailableImage::new(&id).send_verified(device, verified).await {
             error!(
                 error = %eyre::Report::new(err),
                 %id,
@@ -515,7 +515,8 @@ impl<D> Service<D> {
         let key_id = key.key_id;
         if self.policies.handle_public_key(&mut self.device, key).await == PublicKeyUpdate::Updated
         {
-            self.reevaluate_pulled_images_for_key(key_id).await;
+            self.reevaluate_pulled_images(ReevaluateScope::SigningKey(key_id))
+                .await;
         }
     }
 

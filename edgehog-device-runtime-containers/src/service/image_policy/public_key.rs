@@ -732,6 +732,7 @@ mod tests {
         );
         assert!(matches!(
             service
+                .evaluator()
                 .evaluate_pull(&Image::new(None, "quay.io/my-org/app:1.0", None))
                 .await,
             Err(PullPolicyError::MissingSigningKey(k)) if k == key_id
@@ -776,6 +777,7 @@ mod tests {
         );
         assert!(matches!(
             service
+                .evaluator()
                 .evaluate_pull(&Image::new(None, "quay.io/my-org/app:1.0", None))
                 .await,
             Err(PullPolicyError::MissingSigningKey(k)) if k == key_id

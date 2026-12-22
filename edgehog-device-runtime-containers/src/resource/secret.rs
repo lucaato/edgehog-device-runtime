@@ -147,7 +147,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretResource::publish(&mut ctx).await.unwrap();
@@ -178,7 +178,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretResource::unset(&mut ctx).await.unwrap();
@@ -206,7 +206,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretResource::check(&mut ctx).await.unwrap();
@@ -233,7 +233,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         let err = SecretResource::check(&mut ctx).await.unwrap_err();
@@ -281,7 +281,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         let err = SecretResource::check(&mut ctx).await.unwrap_err();
@@ -322,7 +322,7 @@ mod tests {
             device: &mut device,
             client: &client,
             store_dir: tempdir.path(),
-            policies: &mut policies,
+            pull_policy: policies.evaluator(),
         };
 
         SecretResource::clean_up(&mut ctx).await.unwrap();
